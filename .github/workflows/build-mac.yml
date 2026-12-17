@@ -1,0 +1,46 @@
+name: Build Mac app
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-mac.yml'
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-latest, name: AppleSilicon}
+          - {runner: macos-15-intel, name: Intel}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install numpy sounddevice pyinstaller
+      - run: pyinstaller --onefile --name SoundCheck --collect-all _sounddevice_data mac_app.py
+      - name: Smoke test the built app (demo mode)
+        env:
+          SOUNDCHECK_NO_BROWSER: '1'
+        run: |
+          printf '\nXR18\nn\n' | ./dist/SoundCheck > run.log 2>&1 &
+          PID=$!
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8765/api/devices && OK=1 && break
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8765/ | grep -q "EQ bands on this channel" || { echo "This build has the OLD page. Update soundcheck.py and stagehand_mixer.py in the repo."; OK=0; }
+          N=$(curl -sf http://127.0.0.1:8765/api/state | python3 -c "import sys,json;print(len(json.load(sys.stdin)['spectrum']))")
+          test "$N" = 400 || { echo "Spectrum has $N points, expected 400. Old stagehand_mixer.py?"; OK=0; }
+          kill $PID 2>/dev/null || true
+          cat run.log
+          test "$OK" = 1
+      - run: |
+          mkdir dmg && cp dist/SoundCheck dmg/SoundCheck.command
+          chmod +x dmg/SoundCheck.command
+          hdiutil create -volname SoundCheck -srcfolder dmg -ov -format UDZO SoundCheck-${{ matrix.name }}.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SoundCheck-${{ matrix.name }}-build${{ github.run_number }}
+          path: '*.dmg'
+          if-no-files-found: error
