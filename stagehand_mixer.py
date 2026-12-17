@@ -328,6 +328,26 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.reply({"error": str(e)})
 
+def lan_ip(target=None):
+    """This computer's address on the local network. Works with no internet, and in demo mode."""
+    def good(ip): return bool(ip) and not ip.startswith(("127.", "0.", "169.254."))
+    for t in [x for x in (target, "8.8.8.8", "10.255.255.255", "192.168.255.255") if x]:
+        try:
+            p = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); p.connect((t, 9)); ip = p.getsockname()[0]; p.close()
+            if good(ip): return ip
+        except OSError: pass
+    if sys.platform == "darwin":                      # Wi-Fi is usually en0, sometimes en1
+        for ifc in ("en0", "en1", "en2"):
+            try:
+                ip = subprocess.run(["ipconfig", "getifaddr", ifc], capture_output=True, text=True, timeout=3).stdout.strip()
+                if good(ip): return ip
+            except Exception: pass
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if good(ip): return ip
+    except OSError: pass
+    return None
+
 def run():
     global PORT
     for PORT in range(8765, 8785):
@@ -350,10 +370,15 @@ def run():
         if not state: print("WARNING: the mixer has not replied. Check its IP address and your Wi-Fi.")
     url = f"http://127.0.0.1:{PORT}"
     if LAN:
-        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        probe.connect(("10.255.255.255" if DEMO else MIXER, 9))
-        url = f"http://{probe.getsockname()[0]}:{PORT}/?k={KEY}"
-        print("On your iPhone or iPad, open this in Safari:")
+        ip = lan_ip(None if DEMO else MIXER)
+        if ip:
+            url = f"http://{ip}:{PORT}/?k={KEY}"
+            print("On your iPhone or iPad (same Wi-Fi as this Mac), open this in Safari:")
+        else:
+            url = f"http://127.0.0.1:{PORT}/?k={KEY}"
+            print("Could not work out this Mac's Wi-Fi address. Find it in System Settings > Wi-Fi > Details,")
+            print("then on the iPhone/iPad open  http://THAT-ADDRESS:%d/?k=%s" % (PORT, KEY))
+            print("On this Mac you can use:")
     print(url)
     if not os.environ.get("SOUNDCHECK_NO_BROWSER"):
         try:
