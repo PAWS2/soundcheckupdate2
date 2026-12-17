@@ -217,6 +217,74 @@ def ringmode(d):
     with rlock: ringlog.clear(); session[0] = time.time()
     return {}
 
+# ---------- problems found while listening (mic, cable or room) ----------
+issues, ilock = {}, threading.Lock()
+istate = {"t0": None, "last": 0.0, "dt": 0.2, "hits": {}, "seen": set(), "rms": []}
+
+def _flag(key, title, detail, worst=None, need=1):
+    """Logs a problem once it has been seen on `need` checks in a row, then keeps timing it."""
+    h = istate["hits"]; h[key] = h.get(key, 0) + 1; istate["seen"].add(key)
+    if h[key] < need: return
+    now = time.time()
+    with ilock:
+        e = issues.setdefault(key, {"title": title, "detail": detail, "first": now, "secs": 0.0, "worst": worst, "last": now})
+        e["secs"] += istate["dt"]; e["last"] = now; e["detail"] = detail
+        if worst is not None: e["worst"] = worst if e["worst"] is None else max(e["worst"], worst)
+
+def _band(arr, lo, hi):
+    sel = (m.freqs >= lo) & (m.freqs < hi)
+    return 10 * np.log10(np.mean(10 ** (arr[sel] / 10)) + 1e-12)
+
+def scan_issues(db):
+    """Looks at what the microphone or channel is giving us and records anything that sounds wrong."""
+    if not m.audio["on"]: return
+    now = time.time()
+    if istate["t0"] is None: istate["t0"] = now
+    istate["dt"] = min(max(now - istate["last"], 0.05), 1.0) if istate["last"] else 0.2
+    istate["last"] = now; istate["seen"] = set()
+    buf = m.audio["buf"]; peak = float(np.max(np.abs(buf))); rms = float(np.sqrt(np.mean(buf ** 2)))
+    pdb, rdb = 20 * math.log10(peak + 1e-9), 20 * math.log10(rms + 1e-9)
+    w = istate["rms"]; w.append((now, rdb)); istate["rms"] = w = [x for x in w if now - x[0] < 8]
+    if peak >= 0.89:
+        _flag("clip", "Clipping (distorted)", f"The signal hit {pdb:.1f} dBFS. Turn the gain down or move the microphone back.", pdb)
+    d = np.abs(np.diff(buf))
+    if d.size and d.max() > 0.4 and rms < 0.1 and peak < 0.89:
+        _flag("crackle", "Crackle or pops", "Sudden clicks while the level is low. Often a loose or damaged cable, plug or microphone.", None, 2)
+    if w[-1][0] - w[0][0] >= 6:
+        top = max(x[1] for x in w)
+        if top < -75: _flag("dead", "No signal", "Silent. Check the microphone is plugged in, switched on, not muted and that the right input is chosen.")
+        elif top < -50: _flag("quiet", "Very quiet signal", f"The loudest it got was {top:.0f} dBFS. Move the microphone closer or raise the gain.", -top)
+    ok = rdb > -70
+    h = (m.freqs[1] - m.freqs[0]); 
+    for f0 in (50, 60):
+        n = 0
+        for k in (1, 2, 3, 4):
+            i = int(round(k * f0 / h)); a = db[i - 1:i + 2].max()
+            if a > -70 and a - np.median(np.r_[db[i - 12:i - 4], db[i + 5:i + 13]]) >= 15: n += 1
+        if n >= 3: istate["hum"] = True; _flag("hum", "Mains hum", f"Steady buzz at {f0} Hz and its harmonics. Usually a ground loop or a bad or unbalanced cable. Try another cable or socket, or a DI box.", None, 15)
+    humming = istate.pop("hum", False)
+    avg = m.spectrum_avg
+    if avg is not None and ok:
+        mid = _band(avg, 1000, 4000)
+        if mid > -70 and _band(avg, 8000, 16000) - mid > -12:
+            _flag("hiss", "Hiss / noisy microphone", "A lot of energy at high frequencies, like hiss. A noisy or cheap microphone, a high gain setting or a bad cable.", None, 25)
+        low = _band(avg, 20, 60)
+        if not humming and low > -65 and low > _band(avg, 200, 2000) + 3:
+            _flag("rumble", "Low rumble", "More energy below 60 Hz than in the middle. Handling noise, wind or stage vibration. Switch on the low cut (80 to 100 Hz).", None, 15)
+    for k in list(istate["hits"]):
+        if k not in istate["seen"]: istate["hits"][k] = 0
+
+def issue_list():
+    t0 = istate["t0"] or time.time(); now = time.time()
+    with ilock: rows = sorted(issues.values(), key=lambda e: e["first"])
+    return [{"title": e["title"], "detail": e["detail"], "t": round(e["first"] - t0, 1), "secs": round(e["secs"], 1),
+             "now": now - e["last"] < 3, "worst": None if e["worst"] is None else round(e["worst"], 1)} for e in rows]
+
+def issues_clear(d):
+    with ilock: issues.clear()
+    istate["t0"] = time.time(); istate["hits"] = {}
+    return {}
+
 last_meter_req = [0.0]
 
 def meter_levels():
@@ -250,8 +318,10 @@ def live(d):
     target = d.get("target") if d.get("target") in m.TARGETS else "vocal"
     db, ring = m.analyse()                        # keeps the averages moving
     log_ring(ring)
+    try: scan_issues(db)
+    except Exception: pass
     out = {"ok": bool(m.DEMO or time.time() - m.last_rx[0] < 8), "mic": bool(m.MIC), "micon": bool(m.audio["on"]), "room": dict(room),
-           "meters": meter_levels(), "ringlog": ring_list(), "eq": r1(eq_curve(strip)),
+           "meters": meter_levels(), "ringlog": ring_list(), "issues": issue_list(), "eq": r1(eq_curve(strip)),
            "avg": [], "target": [], "bars": []}
     base, nb = m.STRIPS[strip]
     out["eqon"] = bool(m.state.get(f"{base}/eq/on", 1))
@@ -573,6 +643,10 @@ def mic_pcm(d):
     if abs(rate - m.RATE) > 1:                              # Safari may not give 48 kHz
         n = int(len(x) * m.RATE / rate)
         x = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x)
+    fresh = not m.audio["on"] or time.time() - istate.get("pcm_t", 0) > 2
+    istate["pcm_t"] = time.time()
+    if fresh:                                               # a fresh start: forget the last session's audio
+        m.audio["buf"] = np.zeros(m.N); istate["rms"] = []; istate["hits"] = {}; istate["last"] = 0.0
     m.audio["buf"] = np.concatenate((m.audio["buf"], x))[-m.N:]
     m.audio["on"] = True
     return {}
@@ -588,7 +662,7 @@ def mic_mac(d):
     return {}
 
 m.EXTRA.update({
-    "/api/pcm": mic_pcm, "/api/micstop": mic_stop, "/api/micmac": mic_mac,
+    "/api/pcm": mic_pcm, "/api/issuesclear": issues_clear, "/api/micstop": mic_stop, "/api/micmac": mic_mac,
     "/api/live": live, "/api/preview": preview, "/api/ringmode": ringmode, "/api/gain": gain_check,
     "/api/gainset": gain_set, "/api/applycuts": apply_cuts, "/api/undo2": undo,
     "/api/inspect": inspect, "/api/noise": noise_check, "/api/roomstart": room_start, "/api/roomstop": room_stop,
@@ -672,6 +746,9 @@ body.miconly #chs,body.miconly #srcNote,body.miconly .sw,body.miconly #bUndo,bod
 <canvas id=cv2></canvas>
 <div id=eqNote class=mute style="margin-top:4px">Yellow: the mixer's EQ now. Purple: with the suggested changes added. The numbered circles mark each EQ band, and are the same on the graph above.</div>
 </section>
+<section class=panel id=issPanel><h3>Problems found while listening</h3>
+<div class=row><button onclick=issClear()>Clear list</button><button onclick=issSave()>Save list (.txt)</button><span class=mute>Feedback, clipping, hum, hiss, rumble, crackle and a silent or very quiet microphone are noted here with the time they started.</span></div>
+<div id=iss class=mute>Nothing found yet.</div></section>
 <div class=cols>
 <div>
 <section class=panel><h3>Suggestions</h3>
@@ -786,6 +863,16 @@ async function ringmode(){ringOn=!ringOn;bRing.className=ringOn?'on':'';await ap
 function ringLog(list){rlog.textContent='';if(!list.length)return;const t=el('table');t.innerHTML='<tr><th>Frequency</th><th>Peak level</th><th>Rang for</th><th>First seen</th><th></th></tr>';
 for(const r of list){const tr=el('tr');for(const v of[r.f+' Hz',r.db+' dB',r.secs+' s','+'+r.t+' s'])tr.append(el('td',v));
 const td=el('td');if(allow.checked){const b=el('button','Cut');b.onclick=()=>api('applycuts',A({strip:ch.value,cuts:[{f:r.f,g:-6,q:8}]})).then(j=>say('Cut '+r.f+' Hz on '+ch.value));td.append(b)}tr.append(td);t.append(tr)}rlog.append(t)}
+// ----- problems found -----
+let issList=[];
+function issShow(list){issList=list;iss.textContent='';if(!list.length){iss.className='mute';iss.textContent=(mic||window.SC_MIC_FAKE)?'Nothing wrong so far. Listening...':'Nothing found yet.';return}
+iss.className='';const t=el('table');t.innerHTML='<tr><th>Problem</th><th>What to do</th><th>Started</th><th>Lasted</th><th>Now</th></tr>';
+for(const r of list){const tr=el('tr');tr.append(el('td',r.title));tr.append(el('td',r.detail));tr.append(el('td','+'+r.t+' s'));tr.append(el('td',r.secs+' s'));
+const n=el('td',r.now?'happening':'stopped');n.style.color=r.now?'#ff6b5e':'#8795a0';tr.append(n);t.append(tr)}iss.append(t)}
+async function issClear(){await api('issuesclear',{});issShow([])}
+function issSave(){if(!issList.length){say('Nothing to save yet.');return}
+const lines=['Sound Check: problems found','Saved '+new Date().toLocaleString(),'',...issList.map(r=>'+'+r.t+' s  '+r.title+' (lasted '+r.secs+' s, '+(r.now?'still happening':'stopped')+')\n    '+r.detail)];
+const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/plain'}));a.download='SoundCheck-problems.txt';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}
 // ----- room -----
 async function room(){const s=lastLive&&lastLive.room.state;
 if(s=='running'){await api('roomstop',{});return}
@@ -915,7 +1002,7 @@ const m=await api('live',{strip:ch.value,target:shape.value});if(!frozen){lastLi
 document.body.classList.toggle('miconly',!!m.mic);
 if(m.mic){dot.textContent='microphone only (no mixer)';dot.style.color='#ffb454'}else{dot.textContent=m.ok?'mixer connected':'no reply from the mixer';dot.style.color=m.ok?'#5fc6b8':'#ff6b5e'}
 bad.style.display=m.ok?'none':'block';bad.textContent='The mixer is not answering. Check that this computer is on the same Wi-Fi as the mixer, that the IP address is right, and that Terminal is allowed under Local Network in System Settings.';
-showMeters(m.meters);bandChips(m);ringLog(m.ringlog);roomShow(m.room);
+showMeters(m.meters);bandChips(m);ringLog(m.ringlog);issShow(m.issues||[]);roomShow(m.room);
 const kk=j.ring.map(r=>r.f).join();if(kk!==seen){seen=kk;fb.textContent=kk?'Ringing now:':'No feedback detected.';
 for(const r of j.ring){const b=el('button','Cut '+r.f+' Hz','hot');b.onclick=()=>{if(allow.checked)api('applycuts',A({strip:ch.value,cuts:[r]})).then(()=>say('Cut '+r.f+' Hz on '+ch.value));else say('Set a cut at '+r.f+' Hz on the mixer. Tick Allow changes to let this app do it.')};fb.append(b)}}
 draw()}catch(e){}finally{busy=false}}
